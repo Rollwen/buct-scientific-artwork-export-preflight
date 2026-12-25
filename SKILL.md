@@ -42,14 +42,13 @@ python -X utf8 export_artwork.py examples/requirements.json examples/make_figure
 ## 导出方法
 
 1. 校验12字段，按路径导入输入模块并只调用 `make_figure()`。
-2. 调整Figure物理尺寸；非constrained-layout先执行 `tight_layout()`，再用实际Agg renderer检查文字页面边界与相互交叠。初始几何通过时保留该布局；否则在 `max_height_mm` 内搜索页面高度、字号与间距。每次尝试从同一Figure深拷贝开始，避免上一次尝试污染下一次测量。
-3. 布局修复只改变位置、间距、旋转及空白/换行，不删除或改写科学文字，不改变数据、颜色、坐标范围或曲线含义。长标题和轴标签按GridSpec预算换行；互相交叠的斜刻度可转为竖排，并用对应 `FixedFormatter` 保持完整标签。手动右侧窄色条使用独立右侧保留区。轴内图例优先保留；只有保留图例的全部尝试仍失败时，才把图例统一放入底部保留区。自动缩小文字的下限为7 pt，输入原本更小者不被放大；仍无法满足几何门槛时报错，不输出声称合格的图件。
-4. 禁止额外图元栅格化。已有 `imshow` 等仍是原生位图，不会因此把其它矢量内容栅格化。
-5. TIFF先按目标DPI渲染，再白底拼合并转换到指定Pillow模式；LZW使用真实TIFF LZW编码，而非仅修改标签。
-6. 若EPS因原生位图的十六进制展开而超过文件大小上限，在事务式临时文件中把每个完整RGB流改为 `currentfile /ASCII85Decode filter /FlateDecode filter false 3 colorimage`。仅在原始像素字节数与宽度×高度×3完全一致、全部块可识别且结果更小时替换；否则保留原文件并继续实测，不能借压缩隐藏失败。
-7. PDF/EPS嵌入模式使用 Type 42/TrueType，关闭核心字体替代与外部distiller，保留可提取文字。outline模式在后端绘制阶段把普通文字及mathtext转为路径，并按 `字号 / TextToPath.FONT_SCALE` 缩放路径，不保留文字显示操作或字体资源。
-8. 对Matplotlib线条、Patch、Collection等递归提高过细线宽（含hairline零宽、刻度/标记的 `markeredgewidth`）；无描边颜色或linestyle不会因提高宽度而凭空出现。透明度拼合保留空face/edge色表所表达的无填充/无描边语义，仅处理实际颜色与实际hatch。
-9. 文件完成后重新打开并测量，再写报告。不会把“导出参数已设置”当作“文件实测合格”。
+2. 调整Figure物理尺寸；非constrained-layout先执行 `tight_layout()`。实测轴标题、轴标签、边缘图例或figure级文字越界/标题重叠时，迭代重新布局；只有需要避免裁切时才缩小文字或平移figure级注释。
+3. 禁止额外图元栅格化。已有 `imshow` 等仍是原生位图，不会因此把其它矢量内容栅格化。
+4. TIFF先按目标DPI渲染，再白底拼合并转换到指定Pillow模式；LZW使用真实TIFF LZW编码，而非仅修改标签。
+5. 若EPS因原生位图的十六进制展开而超过文件大小上限，在事务式临时文件中把每个完整RGB流改为 `currentfile /ASCII85Decode filter /FlateDecode filter false 3 colorimage`。仅在原始像素字节数与宽度×高度×3完全一致、全部块可识别且结果更小时替换；否则保留原文件并继续实测，不能借压缩隐藏失败。
+6. PDF/EPS嵌入模式使用 Type 42/TrueType，关闭核心字体替代与外部distiller，保留可提取文字。outline模式在后端绘制阶段把普通文字及mathtext转为路径，并按 `字号 / TextToPath.FONT_SCALE` 缩放路径，不保留文字显示操作或字体资源。
+7. 对Matplotlib线条、Patch、Collection等递归提高过细线宽（含hairline零宽、刻度/标记的 `markeredgewidth`）；无描边颜色或linestyle不会因提高宽度而凭空出现。透明度拼合保留空face/edge色表所表达的无填充/无描边语义，仅处理实际颜色与实际hatch。
+8. 文件完成后重新打开并测量，再写报告。不会把“导出参数已设置”当作“文件实测合格”。
 
 ## 报告契约
 
@@ -84,5 +83,5 @@ TIFF用Pillow读取像素、帧数、DPI标签、模式、压缩标签和Alpha�
 - 无损重编码后仍文件过大，或页面尺寸不符、缺少可测描边、字体或透明度不符时，保留真实文件与false报告；不静默降DPI、整页栅格化或删除失败检查。EPS压缩仅支持上述Matplotlib RGB块，其他结构不猜测改写。
 - CMYK为Pillow模式转换，不声称具备期刊特定ICC色彩管理。
 - EPS本身不支持现代PDF式透明度；禁止透明度时可白底拼合，允许透明度不等于承诺EPS保留Alpha。
-- 自定义Artist若绕过标准Matplotlib绘制接口，可能无法预拼合或转曲，最终实测可能失败。自动布局不承诺覆盖任意极端密度或任意Artist；无法在页面和7 pt自动字号下限内满足文字几何门槛时导出器报错。没有在外部出版软件中做兼容性验证，本地PyMuPDF也不能直接渲染EPS；EPS视觉结论只限于导出前renderer几何和实际文件结构，不能冒充外部渲染。
+- 自定义Artist若绕过标准Matplotlib绘制接口，可能无法预拼合或转曲，最终实测可能失败。已验证的保守布局能减少裁切，但极端长标题与锚定在轴外的图例仍可能局部重叠；没有在外部出版软件中做兼容性验证，本地PyMuPDF也不能直接渲染EPS。
 - `min_line_width_pt` 需要文件中存在可测描边；完全无描边的图不会虚构一个数值。

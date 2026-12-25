@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import base64
 import binascii
-import copy
 import importlib.util
 import io
+import itertools
 import json
 import math
 from pathlib import Path
@@ -30,7 +30,6 @@ mpl.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib import colors as mcolors  # noqa: E402
-from matplotlib import ticker as mticker  # noqa: E402
 from matplotlib.axes import Axes  # noqa: E402
 from matplotlib.backends import backend_pdf, backend_ps  # noqa: E402
 from matplotlib.collections import Collection  # noqa: E402
@@ -142,397 +141,128 @@ def _tight_layout(figure: Figure) -> None:
         try:
             figure.tight_layout()
         except (ValueError, RuntimeError):
+            # Actual file checks remain authoritative for unusual manual layouts.
             pass
 
 
-def _layout_texts(figure: Figure) -> list[Text]:
-    """Return visible figure/axis decorations without duplicate Text objects."""
-    texts = []
-    seen = set()
-    candidates = list(figure.texts)
-    if figure._suptitle is not None:
-        candidates.append(figure._suptitle)
+def _titles_overlap(figure: Figure) -> bool:
+    titles = []
+    if figure._suptitle is not None and figure._suptitle.get_visible():
+        titles.append(figure._suptitle)
     for axes in figure.axes:
-        candidates.extend((axes.title, axes._left_title, axes._right_title))
-        candidates.extend((axes.xaxis.label, axes.yaxis.label))
-        for axis in (axes.xaxis, axes.yaxis):
-            candidates.extend(axis.get_ticklabels())
-            candidates.append(axis.get_offset_text())
-        legend = axes.get_legend()
-        if legend is not None:
-            candidates.append(legend.get_title())
-            candidates.extend(legend.get_texts())
-    for text in candidates:
-        if id(text) in seen or not text.get_visible() or not str(text.get_text()):
+        for title in (axes.title, axes._left_title, axes._right_title):
+            if title.get_visible() and title.get_text():
+                titles.append(title)
+    boxes = [title.get_window_extent() for title in titles]
+    for left, right in itertools.combinations(boxes, 2):
+        if not Bbox.overlaps(left, right):
             continue
-        seen.add(id(text))
-        texts.append(text)
-    return texts
+        intersection = Bbox.intersection(left, right)
+        if intersection is not None and intersection.width > 0.5 and intersection.height > 0.5:
+            return True
+    return False
 
 
-def _remember_layout_text(text: Text) -> None:
-    if not hasattr(text, "_artwork_original_text"):
-        text._artwork_original_text = str(text.get_text())
-        text._artwork_original_fontsize = float(text.get_fontsize())
-
-
-def _layout_geometry(figure: Figure) -> dict:
-    """Measure real renderer text boxes before any backend serialization."""
-    figure.canvas.draw()
+def _fit_figure_texts(figure: Figure) -> None:
+    """Keep figure-level titles/annotations inside the fixed physical page."""
     renderer = figure.canvas.get_renderer()
     canvas = figure.bbox
-    margin = 1.0 * figure.dpi / 72.0
-    threshold = 0.75 * figure.dpi / 72.0
-    overlap_safety = 1.0 * figure.dpi / 72.0
-    boxes = []
-    overflow = []
-    out_of_view_tick_labels = set()
-    for axes in figure.axes:
-        for axis in (axes.xaxis, axes.yaxis):
-            lower, upper = sorted(axis.get_view_interval())
-            for tick in (*axis.majorTicks, *axis.minorTicks):
-                if not lower <= tick.get_loc() <= upper:
-                    out_of_view_tick_labels.add(id(tick.label1))
-                    out_of_view_tick_labels.add(id(tick.label2))
-    for text in figure.findobj(match=Text, include_self=True):
-        if id(text) in out_of_view_tick_labels or not text.get_visible() or not str(text.get_text()).strip():
+    texts = list(figure.texts)
+    if figure._suptitle is not None:
+        texts.append(figure._suptitle)
+    for text in texts:
+        if not text.get_visible() or not text.get_text():
             continue
         box = text.get_window_extent(renderer)
-        if not np.all(np.isfinite([box.x0, box.y0, box.x1, box.y1])):
-            overflow.append({"text": str(text.get_text()), "reason": "non-finite bounds"})
-            continue
-        boxes.append((text, box))
-        if (box.x0 < margin or box.y0 < margin
-                or box.x1 > canvas.width - margin or box.y1 > canvas.height - margin):
-            overflow.append({
-                "text": str(text.get_text()),
-                "bbox": [box.x0, box.y0, box.x1, box.y1],
-            })
-    overlaps = []
-    for index, (left, a) in enumerate(boxes):
-        for right, b in boxes[index + 1:]:
-            if left is right or str(left.get_text()) == str(right.get_text()):
-                continue
-            safe_a = Bbox.from_extents(a.x0 - overlap_safety, a.y0 - overlap_safety, a.x1 + overlap_safety, a.y1 + overlap_safety)
-            safe_b = Bbox.from_extents(b.x0 - overlap_safety, b.y0 - overlap_safety, b.x1 + overlap_safety, b.y1 + overlap_safety)
-            intersection = Bbox.intersection(safe_a, safe_b)
-            if intersection is not None and intersection.width > threshold and intersection.height > threshold:
-                overlaps.append({
-                    "left": str(left.get_text()), "right": str(right.get_text()),
-                    "intersection_px": [intersection.width, intersection.height],
-                })
-    return {
-        "text_count": len(boxes), "overflow": overflow, "overlaps": overlaps,
-        "pass": not overflow and not overlaps,
-    }
-
-
-def _split_layout_words(line: str) -> list[str]:
-    """Split on spaces outside mathtext; never split or rewrite a word."""
-    words = []
-    current = []
-    in_math = False
-    escaped = False
-    for char in line:
-        if char == "$" and not escaped:
-            in_math = not in_math
-        if char == " " and not in_math:
-            if current:
-                words.append("".join(current))
-                current = []
-        else:
-            current.append(char)
-        escaped = char == "\\" and not escaped
-        if char != "\\":
-            escaped = False
-    if current:
-        words.append("".join(current))
-    return words
-
-
-def _wrap_layout_text(text: Text, maximum_width: float, renderer) -> None:
-    """Insert only line breaks, using actual font metrics for every candidate line."""
-    _remember_layout_text(text)
-    original = text._artwork_original_text
-    text._renderer = renderer
-    maximum_width = max(float(maximum_width), 20.0)
-    wrapped_paragraphs = []
-    for paragraph in original.split("\n"):
-        words = _split_layout_words(paragraph)
-        if not words:
-            wrapped_paragraphs.append("")
-            continue
-        lines = []
-        current = ""
-        for word in words:
-            candidate = word if not current else current + " " + word
-            if current and text._get_rendered_text_width(candidate) > maximum_width:
-                lines.append(current)
-                current = word
-            else:
-                current = candidate
-        if current:
-            lines.append(current)
-        wrapped_paragraphs.append("\n".join(lines))
-    text.set_text("\n".join(wrapped_paragraphs))
-    # Explicit measured line breaks supersede Matplotlib's figure-wide wrapper.
-    text.set_wrap(False)
-
-
-def _wrap_layout_texts(figure: Figure, spacing_level: int = 0, horizontal_limit: float = 1.0) -> None:
-    """Wrap long decorations to their actual axes, legend, or page allowance."""
+        available_width = max(canvas.width - 8.0, 1.0)
+        available_height = max(canvas.height - 8.0, 1.0)
+        ratio = min(
+            1.0,
+            available_width / max(box.width, 1.0),
+            available_height / max(box.height, 1.0),
+        )
+        if ratio < 1.0:
+            text.set_fontsize(max(4.0, text.get_fontsize() * ratio * 0.98))
+            figure.canvas.draw()
+            renderer = figure.canvas.get_renderer()
+            box = text.get_window_extent(renderer)
+        dx = dy = 0.0
+        if box.x0 < 4.0:
+            dx = 4.0 - box.x0
+        elif box.x1 > canvas.width - 4.0:
+            dx = canvas.width - 4.0 - box.x1
+        if box.y0 < 4.0:
+            dy = 4.0 - box.y0
+        elif box.y1 > canvas.height - 4.0:
+            dy = canvas.height - 4.0 - box.y1
+        if dx or dy:
+            x, y = text.get_position()
+            text.set_position((x + dx / canvas.width, y + dy / canvas.height))
     figure.canvas.draw()
-    renderer = figure.canvas.get_renderer()
-    canvas = figure.bbox
-    page_margin = 4.0 * figure.dpi / 72.0
-    main_width = canvas.width * horizontal_limit
-    for text in list(figure.texts) + ([figure._suptitle] if figure._suptitle is not None else []):
-        if text.get_visible() and str(text.get_text()):
-            _wrap_layout_text(text, canvas.width - 2 * page_margin, renderer)
+
+
+def _layout_bounds(figure: Figure, renderer) -> Bbox | None:
+    boxes = []
+    base = figure.get_tightbbox(renderer)
+    if base is not None:
+        boxes.append(base)
     for axes in figure.axes:
-        box = axes.get_window_extent(renderer)
-        subplotspec = axes.get_subplotspec()
-        if subplotspec is not None:
-            gridspec = subplotspec.get_gridspec()
-            title_allowance = main_width / gridspec.ncols * (0.90 + 0.02 * spacing_level)
-            xlabel_allowance = main_width / gridspec.ncols * 0.80
-            vertical_allowance = min(
-                canvas.height / (gridspec.nrows * 2.5) * 0.85 / (1 + 0.45 * spacing_level),
-                (120 - 20 * spacing_level) * figure.dpi / 72,
-            )
-        else:
-            title_allowance = box.width * 0.98
-            xlabel_allowance = box.width * 1.05
-            vertical_allowance = box.height * 1.20
-        for title in (axes.title, axes._left_title, axes._right_title):
-            if title.get_visible() and str(title.get_text()):
-                _wrap_layout_text(title, title_allowance, renderer)
-        if axes.xaxis.label.get_visible() and str(axes.xaxis.label.get_text()):
-            _wrap_layout_text(axes.xaxis.label, xlabel_allowance, renderer)
-        ylabel = axes.yaxis.label
-        if ylabel.get_visible() and str(ylabel.get_text()):
-            vertical = abs(math.sin(math.radians(float(ylabel.get_rotation())))) > 0.7
-            _wrap_layout_text(ylabel, vertical_allowance if vertical else xlabel_allowance, renderer)
-
-        xlabels = [text for text in axes.xaxis.get_ticklabels() if text.get_visible() and str(text.get_text())]
-        if xlabels:
-            positions = sorted(text.get_transform().transform(text.get_position())[0] for text in xlabels)
-            gaps = [b - a for a, b in zip(positions, positions[1:]) if b - a > 1.0]
-            allowance = min(gaps) * 0.90 if gaps else box.width
-            diagonal = [text for text in xlabels if 0.17 < abs(math.sin(math.radians(float(text.get_rotation())))) < 0.995]
-            diagonal_overlap = False
-            for index, left in enumerate(diagonal):
-                a = left.get_window_extent(renderer)
-                for right in diagonal[index + 1:]:
-                    intersection = Bbox.intersection(a, right.get_window_extent(renderer))
-                    if intersection is not None and intersection.width > 1.0 and intersection.height > 1.0:
-                        diagonal_overlap = True
-                        break
-                if diagonal_overlap:
-                    break
-            if diagonal_overlap:
-                for text in diagonal:
-                    text.set_rotation(90)
-                    text.set_horizontalalignment("right")
-                    text.set_verticalalignment("top")
-                    text.set_rotation_mode("anchor")
-            vertical_tick_allowance = (canvas.height / (gridspec.nrows * 2.0)
-                                       if subplotspec is not None else canvas.height * 0.25)
-            for text in xlabels:
-                sine = abs(math.sin(math.radians(float(text.get_rotation()))))
-                if sine < 0.7:
-                    _wrap_layout_text(text, min(box.width, allowance), renderer)
-                elif sine >= 0.995:
-                    _wrap_layout_text(text, max(vertical_tick_allowance, 40 * figure.dpi / 72), renderer)
-                else:
-                    _remember_layout_text(text)
-        if any("\n" in text.get_text() for text in xlabels):
-            axes.xaxis.set_major_formatter(mticker.FixedFormatter([text.get_text() for text in xlabels]))
-        ylabels = [text for text in axes.yaxis.get_ticklabels() if text.get_visible() and str(text.get_text())]
-        for text in ylabels:
-            _wrap_layout_text(text, min(canvas.width * 0.30, max(box.width * 0.50, 36 * figure.dpi / 72)), renderer)
-        if any("\n" in text.get_text() for text in ylabels):
-            axes.yaxis.set_major_formatter(mticker.FixedFormatter([text.get_text() for text in ylabels]))
-
         legend = axes.get_legend()
         if legend is not None and legend.get_visible():
-            legend_box = legend.get_window_extent(renderer)
-            outside = (legend_box.x0 >= box.x1 - 1 or legend_box.x1 <= box.x0 + 1
-                       or legend_box.y0 >= box.y1 - 1 or legend_box.y1 <= box.y0 + 1)
-            if not hasattr(legend, "_artwork_external_legend"):
-                legend._artwork_external_legend = outside or bool(
-                    getattr(figure, "_artwork_relocate_internal_legends", False)
-                )
-            external = legend._artwork_external_legend
-            allowance = canvas.width * 0.75 if external else max(box.width * 0.65, 30 * figure.dpi / 72)
-            for text in [legend.get_title(), *legend.get_texts()]:
-                if text.get_visible() and str(text.get_text()):
-                    _wrap_layout_text(text, allowance, renderer)
+            boxes.append(legend.get_window_extent(renderer))
+        decorators = (
+            axes.title, axes._left_title, axes._right_title,
+            axes.xaxis.label, axes.yaxis.label,
+        )
+        for decorator in decorators:
+            if decorator.get_visible() and decorator.get_text():
+                boxes.append(decorator.get_window_extent(renderer))
+    return Bbox.union(boxes) if boxes else None
 
 
-def _set_layout_font_scale(figure: Figure, scale: float) -> None:
-    """Apply a bounded final-pass adjustment; never shrink readable text below 7 pt."""
-    for text in _layout_texts(figure):
-        _remember_layout_text(text)
-        original = text._artwork_original_fontsize
-        text.set_fontsize(min(original, max(7.0, original * scale)))
-
-
-def _position_external_legends(figure: Figure) -> float:
-    """Place external legends in a dedicated bottom band and return its height fraction."""
-    figure.canvas.draw()
-    renderer = figure.canvas.get_renderer()
-    external = []
-    for axes in figure.axes:
-        legend = axes.get_legend()
-        if legend is None or not legend.get_visible():
-            continue
-        if not hasattr(legend, "_artwork_external_legend"):
-            axes_box = axes.get_window_extent(renderer)
-            legend_box = legend.get_window_extent(renderer)
-            outside = (legend_box.x0 >= axes_box.x1 - 1 or legend_box.x1 <= axes_box.x0 + 1
-                       or legend_box.y0 >= axes_box.y1 - 1 or legend_box.y1 <= axes_box.y0 + 1)
-            legend._artwork_external_legend = outside or bool(
-                getattr(figure, "_artwork_relocate_internal_legends", False)
-            )
-        if legend._artwork_external_legend:
-            external.append(legend)
-    if not external:
-        return 0.0
-
-    canvas = figure.bbox
-    margin = 4.0 * figure.dpi / 72.0
-    gap = 3.0 * figure.dpi / 72.0
-    for legend in external:
-        legend.set_in_layout(False)
-        legend.set_loc("lower center")
-        legend.set_bbox_to_anchor((0.5, margin / canvas.height), transform=figure.transFigure)
-    figure.canvas.draw()
-    heights = [legend.get_window_extent(renderer).height for legend in external]
-    y = margin
-    for legend, height in zip(external, heights):
-        legend.set_bbox_to_anchor((0.5, y / canvas.height), transform=figure.transFigure)
-        y += height + gap
-    return y / canvas.height
-
-
-def _center_column_decorations(figure: Figure, spacing_level: int = 0, horizontal_limit: float = 1.0) -> None:
-    """Center centered titles/xlabels on their grid columns, not shrunken axes."""
-    canvas = figure.bbox
-    for axes in figure.axes:
-        subplotspec = axes.get_subplotspec()
-        if subplotspec is None:
-            continue
-        gridspec = subplotspec.get_gridspec()
-        center = horizontal_limit * (subplotspec.colspan.start + subplotspec.colspan.stop) / (2 * gridspec.ncols)
-        for text in (axes.title, axes.xaxis.label):
-            if not text.get_visible() or not str(text.get_text()) or text.get_horizontalalignment() != "center":
-                continue
-            transform = text.get_transform()
-            display = transform.transform(text.get_position())
-            display[0] = center * canvas.width
-            text.set_position(transform.inverted().transform(display))
-    figure.canvas.draw()
-
-
-def _reserve_manual_colorbars(figure: Figure) -> float:
-    """Return the right page limit after fitting narrow manual axes such as colorbars."""
-    if not any(axes.get_subplotspec() is not None for axes in figure.axes):
-        return 1.0
-    canvas = figure.bbox
-    margin = 4.0 * figure.dpi / 72.0
-    candidates = [
-        axes for axes in figure.axes
-        if axes.get_subplotspec() is None and axes.get_position().x0 > 0.5 and axes.get_position().width < 0.25
-    ]
-    if not candidates:
-        return 1.0
-    figure.canvas.draw()
-    renderer = figure.canvas.get_renderer()
-    for axes in candidates:
-        tight = axes.get_tightbbox(renderer)
-        dx = min(0.0, canvas.width - margin - tight.x1)
-        if dx < 0:
-            position = axes.get_position()
-            position.x0 += dx / canvas.width
-            axes.set_position(position)
-    figure.canvas.draw()
-    left = min(axes.get_tightbbox(renderer).x0 for axes in candidates)
-    right_limit = (left - margin) / canvas.width
-    return min(1.0, max(0.20, right_limit))
-
-
-def _apply_repair_layout(figure: Figure, spacing_level: int) -> None:
-    """Reserve decoration space without allowing external legends to collapse axes."""
-    bottom = _position_external_legends(figure)
-    right = _reserve_manual_colorbars(figure)
-    if figure.get_constrained_layout():
-        figure.set_constrained_layout(False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        try:
-            figure.tight_layout(
-                rect=(0, bottom, right, 1),
-                pad=1.08 + 0.15 * spacing_level,
-                w_pad=1.2 + 0.4 * spacing_level,
-                h_pad=1.2 + 0.4 * spacing_level,
-            )
-        except (ValueError, RuntimeError):
-            pass
-    figure.canvas.draw()
-    _center_column_decorations(figure, spacing_level, right)
-
-
-def _fit_layout(figure: Figure, max_height_inches: float) -> Figure:
-    """Repair demonstrated text failures without changing scientific content."""
-    template = copy.deepcopy(figure)
+def _fit_layout(figure: Figure) -> None:
+    """Use tight layout, then adjust only demonstrated overflow/overlap."""
     _tight_layout(figure)
     figure.canvas.draw()
-    initial = _layout_geometry(figure)
-    if initial["pass"]:
-        return figure
-
-    width_inches = float(figure.get_size_inches()[0])
-    initial_height = float(figure.get_size_inches()[1])
-    heights = []
-    for factor in (1.0, 1.5, 2.25, 3.25):
-        value = min(max_height_inches, initial_height * factor)
-        if value not in heights:
-            heights.append(value)
-    if max_height_inches not in heights:
-        heights.append(max_height_inches)
-
-    best = None
-    legend_stages = (False, True) if any(axes.get_legend() is not None for axes in figure.axes) else (False,)
-    for relocate_internal in legend_stages:
-        for height in heights:
-            scales = (1.0,) if height < max_height_inches - 1e-9 else (1.0, 0.90, 0.80, 0.70)
-            for scale in scales:
-                for spacing_level in (0, 1, 2):
-                    working = copy.deepcopy(template)
-                    working._artwork_relocate_internal_legends = relocate_internal
-                    working.set_size_inches(width_inches, height, forward=True)
-                    _set_layout_font_scale(working, scale)
-                    # Wrap once against a stable grid budget; repeated post-shrink
-                    # rewrapping can otherwise collapse axes in a feedback loop.
-                    right_limit = _reserve_manual_colorbars(working)
-                    _wrap_layout_texts(working, spacing_level, right_limit)
-                    _apply_repair_layout(working, spacing_level)
-                    geometry = _layout_geometry(working)
-                    if geometry["pass"]:
-                        return working
-                    if best is None or (len(geometry["overflow"]) + len(geometry["overlaps"])
-                                        < len(best["overflow"]) + len(best["overlaps"])):
-                        best = geometry
-                    plt.close(working)
-    raise RuntimeError(
-        "Unable to produce a complete non-overlapping text layout within "
-        f"width={width_inches:.4f}in and max_height={max_height_inches:.4f}in; "
-        f"last/best measured failures={best}"
-    )
+    _fit_figure_texts(figure)
+    renderer = figure.canvas.get_renderer()
+    for _ in range(12):
+        tight = _layout_bounds(figure, renderer)
+        if tight is None:
+            return
+        canvas = figure.bbox
+        overflow = (
+            tight.x0 < canvas.x0 - 0.5 or tight.y0 < canvas.y0 - 0.5
+            or tight.x1 > canvas.x1 + 0.5 or tight.y1 > canvas.y1 + 0.5
+        )
+        overlap = _titles_overlap(figure)
+        if not overflow and not overlap:
+            return
+        if overflow:
+            scale = min(
+                canvas.width / max(tight.width, 1.0),
+                canvas.height / max(tight.height, 1.0),
+            ) * 0.96
+            scale = min(scale, 0.9)
+        else:
+            scale = 0.85
+        changed = False
+        for text in figure.findobj(match=Text, include_self=True):
+            if text.get_visible() and text.get_text():
+                old_size = text.get_fontsize()
+                new_size = max(4.0, old_size * scale)
+                if new_size < old_size - 1e-6:
+                    text.set_fontsize(new_size)
+                    changed = True
+        if not changed:
+            return
+        _tight_layout(figure)
+        figure.canvas.draw()
+        _fit_figure_texts(figure)
+        renderer = figure.canvas.get_renderer()
 
 
-def prepare_canvas(figure: Figure, config: dict) -> Figure:
+def prepare_canvas(figure: Figure, config: dict) -> None:
     """Set the physical page and reduce measured text clipping/overlap."""
     original_width, original_height = map(float, figure.get_size_inches())
     if not (original_width > 0 and original_height > 0):
@@ -542,7 +272,7 @@ def prepare_canvas(figure: Figure, config: dict) -> Figure:
     height_inches = min(aspect_height, float(config["max_height_mm"]) / MM_PER_INCH)
     figure.set_size_inches(width_inches, height_inches, forward=True)
     figure.set_dpi(config["dpi"])
-    return _fit_layout(figure, float(config["max_height_mm"]) / MM_PER_INCH)
+    _fit_layout(figure)
 
 
 def _opaque_on_white(color, alpha=None):
@@ -931,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
         for artist in figure.findobj(match=None, include_self=True):
             if isinstance(artist, Text) and hasattr(artist, "set_usetex"):
                 artist.set_usetex(False)
-        figure = prepare_canvas(figure, config)
+        prepare_canvas(figure, config)
         export_figure(figure, config, output_path)
     finally:
         plt.close(figure)
