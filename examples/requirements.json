@@ -1,0 +1,14 @@
+{
+  "journal": "Synthetic example",
+  "file_name": "Figure1.pdf",
+  "format": "PDF",
+  "width_mm": 89,
+  "max_height_mm": 80,
+  "dpi": 300,
+  "color_mode": "RGB",
+  "compression": null,
+  "transparency_allowed": false,
+  "fonts": "embed",
+  "min_line_width_pt": 0.5,
+  "max_file_size_mb": 5
+}
